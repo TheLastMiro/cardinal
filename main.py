@@ -10,20 +10,27 @@ import time
 import logging
 import subprocess
 import threading
+import json
+import requests
 from pathlib import Path
 
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
+from PIL import Image
+import pillow_heif
+
+# Регистрация поддержки HEIC
+pillow_heif.register_heif_opener()
 
 # ---------------------------------------------------------------------------
 # Режим запуска: скрипт (тестирование) или упакованный exe
 # ---------------------------------------------------------------------------
-IS_EXE = getattr(sys, "frozen", False)  # PyInstaller выставляет sys.frozen = True
+IS_EXE = getattr(sys, "frozen", False)
+VERSION = "1.0.0"
+UPDATE_JSON_URL = "https://raw.githubusercontent.com/TheLastMiro/cardinal/main/version.json"
 
 # ---------------------------------------------------------------------------
 # Логирование
-#   - скрипт : INFO и выше → терминал (все события, успехи, ошибки)
-#   - exe    : WARNING и выше → только ошибки, терминала нет
 # ---------------------------------------------------------------------------
 logging.basicConfig(
     level=logging.WARNING if IS_EXE else logging.INFO,
@@ -47,38 +54,34 @@ WATCHED_DIRS = {
     USERPROFILE / "Music",
 }
 
-IMAGE_FORMATS  = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff", ".ico"}
-IMAGE_SRC_PDF  = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff"}  # ico -> pdf не поддерживаем
-IMAGE_DST      = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff"}  # форматы для рендера из документов
+IMAGE_FORMATS  = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff", ".ico", ".heic"}
+IMAGE_SRC_PDF  = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff", ".heic"}
+IMAGE_DST      = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff"}
 OFFICE_FORMATS = {".docx", ".doc", ".xlsx", ".xls", ".pdf"}
 WORD_FORMATS   = {".docx", ".doc"}
 EXCEL_FORMATS  = {".xlsx", ".xls"}
 VIDEO_FORMATS  = {".mp4", ".mkv", ".avi", ".mov"}
+AUDIO_FORMATS  = {".mp3", ".wav", ".flac", ".ogg", ".aac", ".m4a"}
 
-# Путь к ffmpeg: сначала ищем рядом с exe / в _MEIPASS, затем в PATH
 FFMPEG_PATH: str = "ffmpeg"
 
 # ---------------------------------------------------------------------------
 # Вспомогательные функции
 # ---------------------------------------------------------------------------
 
-def _find_ffmpeg() -> str:
-    """
-    Возвращает абсолютный путь к ffmpeg.exe.
-    Порядок поиска:
-      1. рядом с запущенным exe (для PyInstaller --onefile: sys._MEIPASS)
-      2. рядом с main.py / exe на диске
-      3. системный PATH
-    Если не найден — возвращает пустую строку.
-    """
-    candidates: list[Path] = []
+def _parse_version(v_str):
+    """Преобразует строку версии в кортеж чисел для сравнения."""
+    try:
+        return tuple(map(int, v_str.split(".")))
+    except Exception:
+        return (0, 0, 0)
 
-    # PyInstaller распаковывает --add-binary файлы в _MEIPASS
+def _find_ffmpeg() -> str:
+    candidates: list[Path] = []
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         candidates.append(Path(meipass) / "ffmpeg.exe")
 
-    # Папка рядом с исполняемым файлом (exe или main.py)
     exe_dir = Path(sys.executable).parent
     candidates.append(exe_dir / "ffmpeg.exe")
     candidates.append(Path(__file__).parent / "ffmpeg.exe")
@@ -87,7 +90,6 @@ def _find_ffmpeg() -> str:
         if c.exists():
             return str(c)
 
-    # Проверяем PATH
     try:
         result = subprocess.run(
             ["ffmpeg", "-version"],
@@ -114,15 +116,7 @@ def _in_watched(path: Path) -> bool:
 
 
 def _wait_for_file(path: Path, timeout: float = 15.0) -> bool:
-    """
-    Ждёт пока файл:
-      1. Станет доступен для чтения (не заблокирован другим процессом).
-      2. Перестанет меняться в размере — признак того что Windows,
-         антивирус и индексатор полностью отпустили файл после перемещения.
-    """
     deadline = time.monotonic() + timeout
-
-    # Шаг 1: ждём доступности
     while time.monotonic() < deadline:
         try:
             with open(path, "rb"):
@@ -132,7 +126,6 @@ def _wait_for_file(path: Path, timeout: float = 15.0) -> bool:
     else:
         return False
 
-    # Шаг 2: ждём стабильного размера (два замера с паузой совпадают)
     prev_size = -1
     stable_count = 0
     while time.monotonic() < deadline:
@@ -143,7 +136,7 @@ def _wait_for_file(path: Path, timeout: float = 15.0) -> bool:
             continue
         if size == prev_size:
             stable_count += 1
-            if stable_count >= 2:   # два совпадения подряд = файл не меняется
+            if stable_count >= 2:
                 return True
         else:
             stable_count = 0
@@ -153,17 +146,80 @@ def _wait_for_file(path: Path, timeout: float = 15.0) -> bool:
     return False
 
 # ---------------------------------------------------------------------------
+# Автообновление
+# ---------------------------------------------------------------------------
+
+def _check_for_updates():
+    """Проверяет обновления в отдельном потоке."""
+    if not IS_EXE:
+        return
+
+    # Пауза перед первой проверкой, чтобы система успела прогрузиться
+    time.sleep(10)
+
+    try:
+        response = requests.get(UPDATE_JSON_URL, timeout=30)
+        if response.status_code == 200:
+            data = response.json()
+            latest_version_str = data.get("version", "0.0.0")
+            download_url = data.get("url")
+
+            if _parse_version(latest_version_str) > _parse_version(VERSION):
+                log.info(f"[Обновление] Найдена новая версия: {latest_version_str}")
+                _perform_update(download_url)
+    except Exception as e:
+        log.error(f"[Обновление] Ошибка при проверке: {e}")
+
+
+def _perform_update(url):
+    """Скачивает обновление и запускает скрипт замены."""
+    try:
+        exe_path = Path(sys.executable).resolve()
+        exe_dir = exe_path.parent
+        update_exe = exe_dir / "Consul_update.exe"
+
+        log.info("[Обновление] Скачивание новой версии...")
+        response = requests.get(url, stream=True, timeout=60)
+        if response.status_code == 200:
+            with open(update_exe, "wb") as f:
+                for chunk in response.iter_content(chunk_size=8192):
+                    f.write(chunk)
+
+            log.info("[Обновление] Файл скачан. Подготовка к перезапуску...")
+
+            bat_path = exe_dir / "update.bat"
+            # Используем cd /d "%~dp0" для корректных путей и os._exit для закрытия процесса
+            bat_content = f"""@echo off
+timeout /t 3 /nobreak > nul
+cd /d "%~dp0"
+:retry
+del /f /q "{exe_path.name}"
+if exist "{exe_path.name}" (
+    timeout /t 1 /nobreak > nul
+    goto retry
+)
+ren "Consul_update.exe" "{exe_path.name}"
+start "" "{exe_path.name}"
+del "%~f0"
+"""
+            with open(bat_path, "w", encoding="cp1251") as f:
+                f.write(bat_content)
+
+            subprocess.Popen([str(bat_path)], shell=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            # Жесткий выход для разблокировки exe
+            os._exit(0)
+    except Exception as e:
+        log.error(f"[Обновление] Ошибка при выполнении обновления: {e}")
+
+# ---------------------------------------------------------------------------
 # Модуль: Изображение -> Изображение
 # ---------------------------------------------------------------------------
 
 def _convert_inplace_image(dst: Path, src_ext: str, dst_ext: str) -> None:
-    from PIL import Image  # type: ignore
-
     tmp = dst.with_name(dst.stem + ".__tmp__" + dst_ext)
 
     try:
         with Image.open(dst) as img:
-            # --- Сохранение в ICO ---
             if dst_ext == ".ico":
                 if img.mode not in ("RGBA", "RGB"):
                     img = img.convert("RGBA")
@@ -172,7 +228,6 @@ def _convert_inplace_image(dst: Path, src_ext: str, dst_ext: str) -> None:
                     ico_sizes = [min(img.size)]
                 img.save(tmp, format="ICO", sizes=[(s, s) for s in ico_sizes])
 
-            # --- Форматы без альфа-канала ---
             elif dst_ext in (".jpg", ".jpeg", ".bmp", ".tiff"):
                 if img.mode in ("RGBA", "LA"):
                     bg = Image.new("RGB", img.size, (255, 255, 255))
@@ -192,13 +247,11 @@ def _convert_inplace_image(dst: Path, src_ext: str, dst_ext: str) -> None:
                     save_kwargs["optimize"] = True
                 img.save(tmp, **save_kwargs)
 
-            # --- Форматы с поддержкой альфа-канала (PNG, WEBP) ---
             else:
                 if img.mode == "P":
                     img = img.convert("RGBA")
                 img.save(tmp)
 
-        # Атомарная замена: tmp заменяет dst за один шаг — файл не теряется
         tmp.replace(dst)
         log.info("[Успех] Изображение: *%s -> *%s  (%s)", src_ext, dst_ext, dst.name)
     except Exception:
@@ -210,8 +263,6 @@ def _convert_inplace_image(dst: Path, src_ext: str, dst_ext: str) -> None:
 # ---------------------------------------------------------------------------
 
 def _convert_inplace_image_to_pdf(dst: Path, src_ext: str) -> None:
-    from PIL import Image  # type: ignore
-
     tmp = dst.with_name(dst.stem + ".__tmp__.pdf")
 
     try:
@@ -241,15 +292,8 @@ def _convert_inplace_image_to_pdf(dst: Path, src_ext: str) -> None:
 # ---------------------------------------------------------------------------
 
 def _convert_pdf_to_image(dst: Path, dst_ext: str) -> None:
-    """
-    Файл dst имеет расширение изображения, но содержит байты PDF.
-    Если PDF однострочный — перезаписываем dst одним изображением.
-    Если страниц несколько — сохраняем каждую рядом как
-    stem_page1.ext, stem_page2.ext ... и удаляем исходный файл.
-    """
-    import fitz  # PyMuPDF  # type: ignore
+    import fitz
 
-    # Расширение -> формат Pillow для сохранения
     pil_fmt_map = {
         ".jpg": "JPEG", ".jpeg": "JPEG",
         ".png": "PNG", ".bmp": "BMP",
@@ -258,12 +302,9 @@ def _convert_pdf_to_image(dst: Path, dst_ext: str) -> None:
     pil_fmt = pil_fmt_map.get(dst_ext, "PNG")
     needs_rgb = dst_ext in (".jpg", ".jpeg", ".bmp", ".tiff")
 
-    # DPI рендеринга: 150 достаточно для просмотра, 300 — для печати
     RENDER_DPI = 300
     matrix = fitz.Matrix(RENDER_DPI / 72, RENDER_DPI / 72)
 
-    # Читаем PDF в память — тогда файл на диске не будет заблокирован
-    # и мы сможем спокойно удалить/переименовать его после рендера
     pdf_bytes = dst.read_bytes()
     pdf = fitz.open(stream=pdf_bytes, filetype="pdf")
     try:
@@ -284,18 +325,15 @@ def _convert_pdf_to_image(dst: Path, dst_ext: str) -> None:
     finally:
         pdf.close()
 
-    # Файл уже не заблокирован — заменяем атомарно или удаляем
     if page_count == 1:
-        tmp.replace(dst)   # атомарно: tmp заменяет dst
+        tmp.replace(dst)
         log.info("[Успех] PDF -> изображение: %s", dst.name)
     else:
-        dst.unlink()       # многостраничный: оригинал удаляем, страницы уже записаны
+        dst.unlink()
         log.info("[Успех] PDF (%d стр.) -> изображения: %s_page*%s", page_count, stem, dst_ext)
 
 
 def _save_pixmap(pix, path: Path, pil_fmt: str, needs_rgb: bool) -> None:
-    """Сохраняет fitz.Pixmap через Pillow (даёт контроль над режимом/качеством)."""
-    from PIL import Image  # type: ignore
     import io
 
     img_bytes = pix.tobytes("png")
@@ -316,7 +354,7 @@ def _save_pixmap(pix, path: Path, pil_fmt: str, needs_rgb: bool) -> None:
         img.save(path, format=pil_fmt, **save_kwargs)
 
 # ---------------------------------------------------------------------------
-# Модуль: Офисные документы (pywin32 / COM)
+# Модуль: Офисные документы
 # ---------------------------------------------------------------------------
 
 _OFFICE_SUPPORTED: set[tuple[str, str]] = {
@@ -328,7 +366,6 @@ _OFFICE_SUPPORTED: set[tuple[str, str]] = {
 
 
 def _convert_inplace_office(dst: Path, src_ext: str, dst_ext: str) -> None:
-    # Проверяем поддерживаемость ДО того как трогаем файл
     if (src_ext, dst_ext) not in _OFFICE_SUPPORTED:
         return
 
@@ -358,7 +395,7 @@ def _convert_inplace_office(dst: Path, src_ext: str, dst_ext: str) -> None:
 
 
 def _word_to_pdf(src: Path, dst: Path) -> None:
-    import win32com.client as win32  # type: ignore
+    import win32com.client as win32
 
     word = win32.DispatchEx("Word.Application")
     word.Visible = False
@@ -380,7 +417,7 @@ def _word_to_pdf(src: Path, dst: Path) -> None:
 
 
 def _word_save_as(src: Path, dst: Path) -> None:
-    import win32com.client as win32  # type: ignore
+    import win32com.client as win32
 
     fmt_map = {".docx": 16, ".doc": 0}
     word = win32.DispatchEx("Word.Application")
@@ -398,7 +435,7 @@ def _word_save_as(src: Path, dst: Path) -> None:
 
 
 def _excel_to_pdf(src: Path, dst: Path) -> None:
-    import win32com.client as win32  # type: ignore
+    import win32com.client as win32
 
     excel = win32.DispatchEx("Excel.Application")
     excel.Visible = False
@@ -423,7 +460,7 @@ def _excel_to_pdf(src: Path, dst: Path) -> None:
 
 
 def _excel_save_as(src: Path, dst: Path) -> None:
-    import win32com.client as win32  # type: ignore
+    import win32com.client as win32
 
     fmt_map = {".xlsx": 51, ".xls": 56}
     excel = win32.DispatchEx("Excel.Application")
@@ -445,12 +482,8 @@ def _excel_save_as(src: Path, dst: Path) -> None:
 # ---------------------------------------------------------------------------
 
 def _convert_office_to_image(dst: Path, src_ext: str, dst_ext: str) -> None:
-    """
-    Двухшаговая конвертация: Word/Excel -> временный PDF -> изображение.
-    Многостраничные документы дают файлы stem_page1.ext, stem_page2.ext, ...
-    """
-    import win32com.client as win32  # type: ignore
-    import fitz                       # PyMuPDF  # type: ignore
+    import win32com.client as win32
+    import fitz
 
     restored = dst.with_suffix(src_ext)
     tmp_pdf  = dst.with_name(dst.stem + ".__tmp__.pdf")
@@ -458,69 +491,35 @@ def _convert_office_to_image(dst: Path, src_ext: str, dst_ext: str) -> None:
     _register_rollback(dst, restored)
     _register_rollback(restored, dst)
     dst.rename(restored)
-    log.info("[Шаг 1/3] Файл подготовлен: %s", restored.name)
 
     try:
-        # ── Шаг 1: документ -> временный PDF ──────────────────────────────
         if src_ext in WORD_FORMATS:
-            log.info("[Шаг 2/3] Запуск Word для экспорта в PDF...")
-            # DispatchEx всегда создаёт новый процесс Word,
-            # не переиспользует зависший экземпляр из предыдущего вызова
             word = win32.DispatchEx("Word.Application")
             word.Visible = False
-            word.DisplayAlerts = 0   # wdAlertsNone — не показывать диалоги
+            word.DisplayAlerts = 0
             doc = None
             try:
-                doc = word.Documents.Open(
-                    str(restored.resolve()),
-                    ReadOnly=True,
-                    AddToRecentFiles=False,
-                )
-                doc.ExportAsFixedFormat(
-                    OutputFileName=str(tmp_pdf.resolve()),
-                    ExportFormat=17,
-                    OpenAfterExport=False,
-                    OptimizeFor=0,
-                )
-                log.info("[Шаг 2/3] Word экспортировал PDF: %s", tmp_pdf.name)
+                doc = word.Documents.Open(str(restored.resolve()), ReadOnly=True, AddToRecentFiles=False)
+                doc.ExportAsFixedFormat(OutputFileName=str(tmp_pdf.resolve()), ExportFormat=17, OpenAfterExport=False, OptimizeFor=0)
             finally:
                 if doc:
                     doc.Close(False)
                 word.Quit()
 
         elif src_ext in EXCEL_FORMATS:
-            log.info("[Шаг 2/3] Запуск Excel для экспорта в PDF...")
             excel = win32.DispatchEx("Excel.Application")
             excel.Visible = False
             excel.DisplayAlerts = False
             wb = None
             try:
-                wb = excel.Workbooks.Open(
-                    str(restored.resolve()),
-                    ReadOnly=True,
-                    AddToMru=False,
-                )
-                wb.ExportAsFixedFormat(
-                    Type=0,
-                    Filename=str(tmp_pdf.resolve()),
-                    Quality=0,
-                    IncludeDocProperties=True,
-                    IgnorePrintAreas=False,
-                    OpenAfterPublish=False,
-                )
-                log.info("[Шаг 2/3] Excel экспортировал PDF: %s", tmp_pdf.name)
+                wb = excel.Workbooks.Open(str(restored.resolve()), ReadOnly=True, AddToMru=False)
+                wb.ExportAsFixedFormat(Type=0, Filename=str(tmp_pdf.resolve()), Quality=0, IncludeDocProperties=True, IgnorePrintAreas=False, OpenAfterPublish=False)
             finally:
                 if wb:
                     wb.Close(False)
                 excel.Quit()
 
-        # ── Шаг 2: временный PDF -> изображение(я) ────────────────────────
-        log.info("[Шаг 3/3] Рендер PDF в изображение...")
-        pil_fmt_map = {
-            ".jpg": "JPEG", ".jpeg": "JPEG",
-            ".png": "PNG",  ".bmp": "BMP",
-            ".webp": "WEBP", ".tiff": "TIFF",
-        }
+        pil_fmt_map = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG", ".bmp": "BMP", ".webp": "WEBP", ".tiff": "TIFF"}
         pil_fmt   = pil_fmt_map.get(dst_ext, "PNG")
         needs_rgb = dst_ext in (".jpg", ".jpeg", ".bmp", ".tiff")
         matrix    = fitz.Matrix(300 / 72, 300 / 72)
@@ -532,7 +531,6 @@ def _convert_office_to_image(dst: Path, src_ext: str, dst_ext: str) -> None:
             if page_count == 1:
                 pix = pdf[0].get_pixmap(matrix=matrix, alpha=False)
                 _save_pixmap(pix, dst, pil_fmt, needs_rgb)
-                log.info("[Успех] %s -> изображение: %s", src_ext, dst.name)
             else:
                 parent, stem = dst.parent, dst.stem
                 for i, page in enumerate(pdf, start=1):
@@ -540,8 +538,6 @@ def _convert_office_to_image(dst: Path, src_ext: str, dst_ext: str) -> None:
                     out_path = parent / f"{stem}_page{i}{dst_ext}"
                     _save_pixmap(pix, out_path, pil_fmt, needs_rgb)
                 dst.unlink(missing_ok=True)
-                log.info("[Успех] %s (%d стр.) -> изображения: %s_page*%s",
-                         src_ext, page_count, stem, dst_ext)
         finally:
             pdf.close()
 
@@ -555,7 +551,6 @@ def _convert_office_to_image(dst: Path, src_ext: str, dst_ext: str) -> None:
         raise
     finally:
         tmp_pdf.unlink(missing_ok=True)
-        # Очищаем записи — иначе они заблокируют следующую конвертацию того же файла
         with _rollback_lock:
             _rollback_events.discard((dst, restored))
             _rollback_events.discard((restored, dst))
@@ -566,9 +561,7 @@ def _convert_office_to_image(dst: Path, src_ext: str, dst_ext: str) -> None:
 
 def _convert_inplace_video(dst: Path, src_ext: str, dst_ext: str) -> None:
     if not FFMPEG_PATH:
-        raise RuntimeError(
-            "ffmpeg не найден. Положите ffmpeg.exe рядом с программой или добавьте в PATH."
-        )
+        raise RuntimeError("ffmpeg не найден.")
 
     restored = dst.with_suffix(src_ext)
     _register_rollback(dst, restored)
@@ -580,38 +573,50 @@ def _convert_inplace_video(dst: Path, src_ext: str, dst_ext: str) -> None:
             cmd = [FFMPEG_PATH, "-y", "-i", str(restored), "-c", "copy", str(dst)]
         else:
             cmd = [
-                FFMPEG_PATH, "-y",
-                "-i", str(restored),
-                "-c:v", "libx264",
-                "-preset", "slow",
-                "-crf", "18",
-                "-c:a", "aac",
-                "-b:a", "192k",
-                "-movflags", "+faststart",
-                str(dst),
+                FFMPEG_PATH, "-y", "-i", str(restored),
+                "-c:v", "libx264", "-preset", "slow", "-crf", "18",
+                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(dst)
             ]
 
-        result = subprocess.run(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-
+        result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
         if result.returncode != 0:
-            err = result.stderr.decode("utf-8", errors="replace")[-600:].strip()
-            # 0xC0000135 = DLL не найдены — нужна статическая сборка ffmpeg
-            if result.returncode == 3221225781:
-                err = (
-                    "ffmpeg.exe не может запуститься: отсутствуют DLL-файлы (код 0xC0000135). "
-                    "Скачайте статическую сборку ffmpeg с gyan.dev/ffmpeg/builds "
-                    "(файл ffmpeg-release-essentials.zip) и замените текущий ffmpeg.exe."
-                )
-            raise RuntimeError(f"ffmpeg вернул код {result.returncode}:\n{err}")
+            raise RuntimeError(f"ffmpeg error: {result.stderr.decode(errors='replace')}")
 
         restored.unlink(missing_ok=True)
         log.info("[Успех] Видео: *%s -> *%s  (%s)", src_ext, dst_ext, dst.name)
+    except Exception:
+        if restored.exists() and not dst.exists():
+            _register_rollback(restored, dst)
+            restored.rename(dst)
+        raise
+    finally:
+        with _rollback_lock:
+            _rollback_events.discard((dst, restored))
+            _rollback_events.discard((restored, dst))
 
+# ---------------------------------------------------------------------------
+# Модуль: Аудио (ffmpeg)
+# ---------------------------------------------------------------------------
+
+def _convert_inplace_audio(dst: Path, src_ext: str, dst_ext: str) -> None:
+    if not FFMPEG_PATH:
+        raise RuntimeError("ffmpeg не найден.")
+
+    restored = dst.with_suffix(src_ext)
+    _register_rollback(dst, restored)
+    _register_rollback(restored, dst)
+    dst.rename(restored)
+
+    try:
+        # -vn убирает видеопоток, если он был (например в mp4 -> mp3)
+        cmd = [FFMPEG_PATH, "-y", "-i", str(restored), "-vn", str(dst)]
+
+        result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
+        if result.returncode != 0:
+            raise RuntimeError(f"ffmpeg error: {result.stderr.decode(errors='replace')}")
+
+        restored.unlink(missing_ok=True)
+        log.info("[Успех] Аудио: *%s -> *%s  (%s)", src_ext, dst_ext, dst.name)
     except Exception:
         if restored.exists() and not dst.exists():
             _register_rollback(restored, dst)
@@ -633,28 +638,22 @@ def dispatch(src_path: Path, dst_path: Path) -> None:
     if src_ext == dst_ext:
         return
 
-    # Изображение -> PDF
     if src_ext in IMAGE_SRC_PDF and dst_ext == ".pdf":
         _convert_inplace_image_to_pdf(dst_path, src_ext)
         return
 
-    # PDF -> Изображение
     if src_ext == ".pdf" and dst_ext in IMAGE_SRC_PDF:
         _convert_pdf_to_image(dst_path, dst_ext)
         return
 
-    # Изображение -> Изображение
     if src_ext in IMAGE_FORMATS and dst_ext in IMAGE_FORMATS:
         _convert_inplace_image(dst_path, src_ext, dst_ext)
         return
 
-    # Word / Excel -> Изображение
     if src_ext in (WORD_FORMATS | EXCEL_FORMATS) and dst_ext in IMAGE_DST:
         _convert_office_to_image(dst_path, src_ext, dst_ext)
         return
 
-    # Офисные документы (оба расширения должны быть офисными,
-    # но не изображениями — иначе .ico/.png могут случайно попасть сюда через .pdf)
     if (src_ext in OFFICE_FORMATS and dst_ext in OFFICE_FORMATS
             and src_ext not in IMAGE_FORMATS and dst_ext not in IMAGE_FORMATS):
         _convert_inplace_office(dst_path, src_ext, dst_ext)
@@ -664,22 +663,21 @@ def dispatch(src_path: Path, dst_path: Path) -> None:
         _convert_inplace_video(dst_path, src_ext, dst_ext)
         return
 
+    if src_ext in (AUDIO_FORMATS | VIDEO_FORMATS) and dst_ext in AUDIO_FORMATS:
+        _convert_inplace_audio(dst_path, src_ext, dst_ext)
+        return
+
 # ---------------------------------------------------------------------------
-# Защита от откатных переименований (rollback loop)
-# Храним пары (src, dst) которые скрипт сам инициировал как откат,
-# чтобы watchdog их не перехватил повторно.
+# Защита от откатных переименований
 # ---------------------------------------------------------------------------
 _rollback_events: set[tuple[Path, Path]] = set()
 _rollback_lock   = threading.Lock()
-
 
 def _register_rollback(src: Path, dst: Path) -> None:
     with _rollback_lock:
         _rollback_events.add((src, dst))
 
-
 def _consume_rollback(src: Path, dst: Path) -> bool:
-    """Возвращает True и удаляет запись, если это откатное переименование."""
     with _rollback_lock:
         key = (src, dst)
         if key in _rollback_events:
@@ -688,23 +686,18 @@ def _consume_rollback(src: Path, dst: Path) -> bool:
     return False
 
 # ---------------------------------------------------------------------------
-# Обёртка с обработкой ошибок, вызывается из потока
+# Обёртка
 # ---------------------------------------------------------------------------
 
 def _safe_convert(src_path: Path, dst_path: Path) -> None:
-    import pythoncom  # type: ignore
+    import pythoncom
     pythoncom.CoInitialize()
     try:
         time.sleep(0.5)
-
         if not dst_path.exists():
-            log.error("[Ошибка] Файл не найден после переименования: %s", dst_path)
             return
-
         if not _wait_for_file(dst_path):
-            log.error("[Ошибка] Файл заблокирован, пропуск: %s", dst_path)
             return
-
         try:
             dispatch(src_path, dst_path)
         except Exception as exc:
@@ -713,118 +706,52 @@ def _safe_convert(src_path: Path, dst_path: Path) -> None:
         pythoncom.CoUninitialize()
 
 # ---------------------------------------------------------------------------
-# Обработчик событий watchdog
+# Watchdog
 # ---------------------------------------------------------------------------
 
 class RenameHandler(FileSystemEventHandler):
-
     def on_moved(self, event) -> None:
         if event.is_directory:
             return
-
-        src = Path(event.src_path)
-        dst = Path(event.dest_path)
-
+        src, dst = Path(event.src_path), Path(event.dest_path)
         if not _in_watched(dst):
             return
-
-        src_ext = src.suffix.lower()
-        dst_ext = dst.suffix.lower()
-
-        if src_ext == dst_ext:
+        src_ext, dst_ext = src.suffix.lower(), dst.suffix.lower()
+        if src_ext == dst_ext or src_ext == ".tmp" or ".__tmp__" in src.name or ".__tmp__" in dst.name:
             return
-
-        # Игнорируем temp-файлы Office/Windows и наши собственные промежуточные файлы
-        if src_ext == ".tmp" or ".__tmp__" in src.name or ".__tmp__" in dst.name:
-            return
-
-        # Если это служебное переименование самого скрипта — игнорируем
         if _consume_rollback(src, dst):
             return
-
         log.info("[Перехват] %s  ->  %s", src.name, dst.name)
-        t = threading.Thread(target=_safe_convert, args=(src, dst), daemon=True)
-        t.start()
+        threading.Thread(target=_safe_convert, args=(src, dst), daemon=True).start()
 
 # ---------------------------------------------------------------------------
 # Точка входа
 # ---------------------------------------------------------------------------
 
-def _register_autostart() -> None:
-    """
-    Добавляет exe в автозапуск Windows (HKCU\\...\\Run).
-    Срабатывает только при запуске из упакованного exe.
-    Если запись уже существует и путь совпадает — ничего не делает.
-    """
-    if not IS_EXE:
-        return
-
-    import winreg
-
-    exe_path = sys.executable          # полный путь к Consul.exe
-    key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-    app_name = "Consul"
-
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path,
-                            access=winreg.KEY_SET_VALUE | winreg.KEY_READ) as key:
-            # Проверяем, не устарела ли запись (exe мог быть перемещён)
-            try:
-                current, _ = winreg.QueryValueEx(key, app_name)
-                if current == exe_path:
-                    return          # уже актуально
-            except FileNotFoundError:
-                pass                # записи ещё нет — создадим
-
-            winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, exe_path)
-            log.info("[Автозапуск] Добавлен в реестр: %s", exe_path)
-    except Exception as exc:
-        log.warning("[Автозапуск] Не удалось зарегистрировать: %s", exc)
-
-
 def main() -> None:
     global FFMPEG_PATH
-
     existing_dirs = [d for d in WATCHED_DIRS if d.exists()]
     if not existing_dirs:
-        log.error("Ни одна из папок профиля не найдена. Выход.")
         sys.exit(1)
 
-    # Регистрируем автозапуск (только для exe)
-    _register_autostart()
+    # Автообновление
+    threading.Thread(target=_check_for_updates, daemon=True).start()
 
     FFMPEG_PATH = _find_ffmpeg()
-    if not FFMPEG_PATH:
-        log.warning(
-            "[Предупреждение] ffmpeg не найден — конвертация видео недоступна. "
-            "Положите ffmpeg.exe рядом с программой для включения."
-        )
-
-    if not IS_EXE:
-        log.info("=== Consul запущен (режим скрипта) ===")
-        for d in sorted(existing_dirs):
-            log.info("  Мониторинг: %s", d)
-        log.info("  ffmpeg: %s", FFMPEG_PATH or "не найден")
-        log.info("Ctrl+C для остановки\n")
-
     event_handler = RenameHandler()
     observer = Observer()
-
     for d in existing_dirs:
         observer.schedule(event_handler, str(d), recursive=True)
-
     observer.start()
 
     try:
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
-        if not IS_EXE:
-            log.info("Остановлен.")
+        pass
     finally:
         observer.stop()
         observer.join()
-
 
 if __name__ == "__main__":
     main()
